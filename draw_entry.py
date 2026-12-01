@@ -1,213 +1,245 @@
+"""
+Pure-Python entry picture renderer and PNG writer.
+
+This module implements draw_picture(path) using only the Python
+standard library (zlib, struct, math) so it runs in minimal sandboxes
+without Pillow. It rasterizes shapes into a supersampled RGB buffer and
+encodes a PNG with zlib-compressed IDAT.
+"""
+
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFilter
+import struct
+import zlib
+import math
 
 
-def _hex_to_rgb(h):
+def _hex(h):
     h = h.lstrip('#')
     return tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
 
 
+class Canvas:
+    def __init__(self, w, h, bg=(255, 255, 255)):
+        self.w = w
+        self.h = h
+        self.buf = bytearray(w * h * 3)
+        r, g, b = bg
+        row = bytes([r, g, b]) * w
+        for y in range(h):
+            off = y * w * 3
+            self.buf[off:off + w * 3] = row
+
+    def blend_pixel(self, x, y, color, alpha):
+        if x < 0 or y < 0 or x >= self.w or y >= self.h:
+            return
+        i = (y * self.w + x) * 3
+        br = self.buf[i]
+        bg = self.buf[i + 1]
+        bb = self.buf[i + 2]
+        a = alpha / 255.0
+        nr = int(br * (1 - a) + color[0] * a)
+        ng = int(bg * (1 - a) + color[1] * a)
+        nb = int(bb * (1 - a) + color[2] * a)
+        self.buf[i] = nr
+        self.buf[i + 1] = ng
+        self.buf[i + 2] = nb
+
+    def set_pixel(self, x, y, color):
+        if x < 0 or y < 0 or x >= self.w or y >= self.h:
+            return
+        i = (y * self.w + x) * 3
+        self.buf[i] = color[0]
+        self.buf[i + 1] = color[1]
+        self.buf[i + 2] = color[2]
+
+    def write_png(self, path):
+        raw = bytearray()
+        for y in range(self.h):
+            raw.append(0)
+            off = y * self.w * 3
+            raw.extend(self.buf[off:off + self.w * 3])
+        comp = zlib.compress(bytes(raw), level=9)
+
+        def chunk(tag, data):
+            return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+
+        with open(path, 'wb') as f:
+            f.write(b'\x89PNG\r\n\x1a\n')
+            ihdr = struct.pack('>IIBBBBB', self.w, self.h, 8, 2, 0, 0, 0)
+            f.write(chunk(b'IHDR', ihdr))
+            f.write(chunk(b'IDAT', comp))
+            f.write(chunk(b'IEND', b''))
+
+
 def draw_picture(path):
-    # Draw at 2x and downscale for smooth edges
-    scale = 2
     out_w = 1024
+    scale = 2
     W = out_w * scale
     H = W
 
-    # Colors
-    top_col = _hex_to_rgb('#fff3e0')
-    bot_col = _hex_to_rgb('#ffd9b3')
-    bokeh_col = _hex_to_rgb('#ffe6ec')
-    head_col = _hex_to_rgb('#fff8f0')
-    inner_ear = _hex_to_rgb('#ffb6c1')
-    eye_col = _hex_to_rgb('#4a2c1a')
-    nose_col = _hex_to_rgb('#ff8fa3')
-    blush_col = _hex_to_rgb('#ffc2d1')
-    bow_col = _hex_to_rgb('#e63946')
-    tail_col = _hex_to_rgb('#f4a259')
-    shadow_col = _hex_to_rgb('#d9bfa8')
+    top = _hex('#fff3e0')
+    bot = _hex('#ffd9b3')
+    bokeh_col = _hex('#ffe6ec')
+    head_col = _hex('#fff8f0')
+    inner_ear = _hex('#ffb6c1')
+    eye_col = _hex('#4a2c1a')
+    nose_col = _hex('#ff8fa3')
+    blush_col = _hex('#ffc2d1')
+    bow_col = _hex('#e63946')
+    tail_col = _hex('#f4a259')
+    shadow_col = _hex('#d9bfa8')
 
-    img = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    # Background gradient (vertical)
+    c = Canvas(W, H, bg=(0, 0, 0))
     for y in range(H):
         t = y / (H - 1)
-        r = int(top_col[0] * (1 - t) + bot_col[0] * t)
-        g = int(top_col[1] * (1 - t) + bot_col[1] * t)
-        b = int(top_col[2] * (1 - t) + bot_col[2] * t)
-        draw.line([(0, y), (W, y)], fill=(r, g, b))
+        r = int(top[0] * (1 - t) + bot[0] * t)
+        g = int(top[1] * (1 - t) + bot[1] * t)
+        b = int(top[2] * (1 - t) + bot[2] * t)
+        off = y * W * 3
+        c.buf[off:off + W * 3] = bytes([r, g, b]) * W
 
-    # Bokeh circles in corners (soft)
-    bokeh = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(bokeh)
-    def _bokeh(x, y, r, a):
-        bd.ellipse([x - r, y - r, x + r, y + r], fill=(bokeh_col[0], bokeh_col[1], bokeh_col[2], a))
+    def draw_filled_ellipse(cx, cy, rx, ry, color, alpha=255):
+        y0 = max(0, int(math.floor(cy - ry)))
+        y1 = min(H - 1, int(math.ceil(cy + ry)))
+        for y in range(y0, y1 + 1):
+            dy = (y - cy) / ry
+            v = 1 - dy * dy
+            if v <= 0:
+                continue
+            dx = rx * math.sqrt(v)
+            x0 = max(0, int(math.floor(cx - dx)))
+            x1 = min(W - 1, int(math.ceil(cx + dx)))
+            for x in range(x0, x1 + 1):
+                c.blend_pixel(x, y, color, alpha)
 
-    margin = int(120 * scale)
-    _bokeh(margin, margin, int(80 * scale), 60)
-    _bokeh(W - margin, margin * 1.3, int(60 * scale), 48)
-    _bokeh(W - margin * 1.2, H - margin, int(90 * scale), 50)
-    _bokeh(margin * 1.1, H - margin * 1.2, int(70 * scale), 40)
-    bokeh = bokeh.filter(ImageFilter.GaussianBlur(radius=14))
-    img = Image.alpha_composite(img, bokeh)
-    draw = ImageDraw.Draw(img)
+    def draw_circle_soft(cx, cy, r, color, a_max=120):
+        y0 = max(0, int(math.floor(cy - r)))
+        y1 = min(H - 1, int(math.ceil(cy + r)))
+        for y in range(y0, y1 + 1):
+            dy = y - cy
+            for x in range(max(0, int(math.floor(cx - r))), min(W - 1, int(math.ceil(cx + r))) + 1):
+                dx = x - cx
+                d = math.hypot(dx, dy)
+                if d <= r:
+                    a = int(a_max * (1 - (d / r)))
+                    if a > 0:
+                        c.blend_pixel(x, y, color, a)
 
-    # Positions and sizes (scaled)
+    def draw_line_thick(x0, y0, x1, y1, thickness, color, alpha=255):
+        xmin = max(0, int(min(x0, x1) - thickness))
+        xmax = min(W - 1, int(max(x0, x1) + thickness))
+        ymin = max(0, int(min(y0, y1) - thickness))
+        ymax = min(H - 1, int(max(y0, y1) + thickness))
+        dx = x1 - x0
+        dy = y1 - y0
+        denom = dx * dx + dy * dy
+        for y in range(ymin, ymax + 1):
+            for x in range(xmin, xmax + 1):
+                t = 0.0
+                if denom != 0:
+                    t = ((x - x0) * dx + (y - y0) * dy) / denom
+                    t = max(0.0, min(1.0, t))
+                px = x0 + t * dx
+                py = y0 + t * dy
+                dist = math.hypot(x - px, y - py)
+                if dist <= thickness:
+                    c.blend_pixel(x, y, color, alpha)
+
     cx = W // 2
     cy = H // 2 - int(60 * scale)
-    head_w = int(560 * scale)
-    head_h = int(560 * scale)
 
-    # Ground shadow (under body area)
-    sh = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(sh)
-    sd.ellipse([cx - int(360 * scale), cy + int(240 * scale), cx + int(360 * scale), cy + int(360 * scale)], fill=(shadow_col[0], shadow_col[1], shadow_col[2], 220))
-    sh = sh.filter(ImageFilter.GaussianBlur(radius=50))
-    img = Image.alpha_composite(img, sh)
-    draw = ImageDraw.Draw(img)
+    margin = int(120 * scale)
+    draw_circle_soft(margin, margin, int(80 * scale), bokeh_col, a_max=60)
+    draw_circle_soft(W - margin, int(margin * 1.3), int(60 * scale), bokeh_col, a_max=48)
+    draw_circle_soft(W - int(margin * 1.2), H - margin, int(90 * scale), bokeh_col, a_max=50)
+    draw_circle_soft(int(margin * 1.1), H - int(margin * 1.2), int(70 * scale), bokeh_col, a_max=40)
 
-    # Body (rounded) below head
-    body = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(body)
-    bd.ellipse([cx - int(300 * scale), cy + int(160 * scale), cx + int(300 * scale), cy + int(600 * scale)], fill=head_col + (255,))
-    # front paws
-    bd.ellipse([cx - int(180 * scale), cy + int(430 * scale), cx - int(100 * scale), cy + int(520 * scale)], fill=head_col + (255,))
-    bd.ellipse([cx + int(100 * scale), cy + int(430 * scale), cx + int(180 * scale), cy + int(520 * scale)], fill=head_col + (255,))
-    img = Image.alpha_composite(img, body)
-    draw = ImageDraw.Draw(img)
+    draw_filled_ellipse(cx, cy + int(300 * scale), int(360 * scale), int(80 * scale), shadow_col, alpha=140)
 
-    # Tail: thick arc curling from right
-    td = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    tdr = ImageDraw.Draw(td)
-    tail_box = [cx + int(220 * scale), cy + int(140 * scale), cx + int(740 * scale), cy + int(640 * scale)]
-    tdr.arc(tail_box, start=200, end=320, fill=tail_col + (255,), width=int(56 * scale))
-    # cream stripe along the tail (smaller arc)
-    tdr.arc([tail_box[0] + int(36 * scale), tail_box[1] + int(24 * scale), tail_box[2] - int(36 * scale), tail_box[3] - int(24 * scale)], start=200, end=320, fill=head_col + (255,), width=int(28 * scale))
-    td = td.filter(ImageFilter.GaussianBlur(radius=2))
-    img = Image.alpha_composite(img, td)
-    draw = ImageDraw.Draw(img)
+    draw_filled_ellipse(cx, cy + int(340 * scale), int(300 * scale), int(220 * scale), head_col)
+    draw_filled_ellipse(cx - int(140 * scale), cy + int(490 * scale), int(40 * scale), int(30 * scale), head_col)
+    draw_filled_ellipse(cx + int(140 * scale), cy + int(490 * scale), int(40 * scale), int(30 * scale), head_col)
 
-    # Head
-    head_box = [cx - head_w // 2, cy - head_h // 2, cx + head_w // 2, cy + head_h // 2]
-    draw.ellipse(head_box, fill=head_col)
+    for ang in range(200, 321, 6):
+        a = math.radians(ang)
+        tx = cx + int(420 * scale * math.cos(a))
+        ty = cy + int(320 * scale * math.sin(a))
+        draw_filled_ellipse(tx, ty, int(28 * scale), int(28 * scale), tail_col)
+        draw_filled_ellipse(tx + int(12 * scale), ty - int(6 * scale), int(12 * scale), int(12 * scale), head_col)
 
-    # Ears (triangles with inner pink)
-    ear_w = int(170 * scale)
-    ear_h = int(200 * scale)
-    left_ear = [(cx - int(220 * scale), cy - int(260 * scale)), (cx - int(120 * scale), cy - int(460 * scale)), (cx - int(40 * scale), cy - int(260 * scale))]
-    right_ear = [(cx + int(220 * scale), cy - int(260 * scale)), (cx + int(120 * scale), cy - int(460 * scale)), (cx + int(40 * scale), cy - int(260 * scale))]
-    draw.polygon(left_ear, fill=head_col)
-    draw.polygon(right_ear, fill=head_col)
-    # inner ears
-    draw.polygon([(p[0] + int(18 * scale), p[1] - int(8 * scale)) for p in left_ear], fill=inner_ear)
-    draw.polygon([(p[0] - int(18 * scale), p[1] - int(8 * scale)) for p in right_ear], fill=inner_ear)
+    draw_filled_ellipse(cx, cy, int(280 * scale), int(280 * scale), head_col)
 
-    # Tiny red bow on right ear
-    bow_cx = cx + int(140 * scale)
-    bow_cy = cy - int(370 * scale)
-    bl = [(bow_cx - int(36 * scale), bow_cy), (bow_cx - int(8 * scale), bow_cy - int(28 * scale)), (bow_cx + int(8 * scale), bow_cy + int(12 * scale))]
-    br = [(bow_cx + int(36 * scale), bow_cy), (bow_cx + int(8 * scale), bow_cy - int(28 * scale)), (bow_cx - int(8 * scale), bow_cy + int(12 * scale))]
-    draw.polygon(bl, fill=bow_col)
-    draw.polygon(br, fill=bow_col)
-    draw.ellipse([bow_cx - int(14 * scale), bow_cy - int(12 * scale), bow_cx + int(14 * scale), bow_cy + int(12 * scale)], fill=bow_col)
+    draw_filled_ellipse(cx - int(180 * scale), cy - int(300 * scale), int(100 * scale), int(120 * scale), head_col)
+    draw_filled_ellipse(cx - int(170 * scale), cy - int(310 * scale), int(64 * scale), int(80 * scale), inner_ear,)
+    draw_filled_ellipse(cx + int(180 * scale), cy - int(300 * scale), int(100 * scale), int(120 * scale), head_col)
+    draw_filled_ellipse(cx + int(170 * scale), cy - int(310 * scale), int(64 * scale), int(80 * scale), inner_ear)
 
-    # Tuft of fur
-    tuft_x = cx
-    tuft_y = cy - int(520 * scale)
-    for i, off in enumerate((-36, 0, 36)):
-        draw.arc([tuft_x + int(off * scale) - int(26 * scale), tuft_y - int(12 * scale), tuft_x + int(off * scale) + int(26 * scale), tuft_y + int(36 * scale)], start=200, end=340, fill=(120, 110, 100), width=int(6 * scale))
+    bx = cx + int(140 * scale)
+    by = cy - int(370 * scale)
+    draw_filled_ellipse(bx - int(18 * scale), by, int(36 * scale), int(24 * scale), bow_col)
+    draw_filled_ellipse(bx + int(18 * scale), by, int(36 * scale), int(24 * scale), bow_col)
+    draw_filled_ellipse(bx, by, int(14 * scale), int(12 * scale), bow_col)
 
-    # Eyes: big ovals
+    for off in (-36, 0, 36):
+        draw_filled_ellipse(cx + int(off * scale), cy - int(520 * scale) + int(12 * scale), int(26 * scale), int(14 * scale), (120, 110, 100), alpha=200)
+
     eye_w = int(160 * scale)
     eye_h = int(220 * scale)
     eye_dx = int(140 * scale)
     eye_y = cy - int(80 * scale)
-    left_eye = [cx - eye_dx - eye_w // 2, eye_y - eye_h // 2, cx - eye_dx + eye_w // 2, eye_y + eye_h // 2]
-    right_eye = [cx + eye_dx - eye_w // 2, eye_y - eye_h // 2, cx + eye_dx + eye_w // 2, eye_y + eye_h // 2]
-    draw.ellipse(left_eye, fill=eye_col)
-    draw.ellipse(right_eye, fill=eye_col)
-    # Highlights and subtle iris gradient to make eyes sparkly
-    hl_r = int(72 * scale)
-    # Main big highlight
-    draw.ellipse([left_eye[0] + int(16 * scale), left_eye[1] + int(18 * scale), left_eye[0] + int(16 * scale) + hl_r, left_eye[1] + int(18 * scale) + hl_r], fill=(255, 255, 255))
-    draw.ellipse([right_eye[0] + int(16 * scale), right_eye[1] + int(18 * scale), right_eye[0] + int(16 * scale) + hl_r, right_eye[1] + int(18 * scale) + hl_r], fill=(255, 255, 255))
-    # Secondary small highlights
-    draw.ellipse([left_eye[2] - int(64 * scale), left_eye[1] + int(36 * scale), left_eye[2] - int(64 * scale) + int(24 * scale), left_eye[1] + int(36 * scale) + int(24 * scale)], fill=(255, 255, 255))
-    draw.ellipse([right_eye[2] - int(64 * scale), right_eye[1] + int(36 * scale), right_eye[2] - int(64 * scale) + int(24 * scale), right_eye[1] + int(36 * scale) + int(24 * scale)], fill=(255, 255, 255))
+    draw_filled_ellipse(cx - eye_dx, eye_y, eye_w // 2, eye_h // 2, eye_col)
+    draw_filled_ellipse(cx + eye_dx, eye_y, eye_w // 2, eye_h // 2, eye_col)
+    draw_filled_ellipse(cx - eye_dx + int(16 * scale), eye_y - int(18 * scale), int(72 * scale) // 2, int(72 * scale) // 2, (255, 255, 255))
+    draw_filled_ellipse(cx + eye_dx + int(16 * scale), eye_y - int(18 * scale), int(72 * scale) // 2, int(72 * scale) // 2, (255, 255, 255))
+    draw_filled_ellipse(cx - eye_dx + int(60 * scale), eye_y + int(36 * scale), int(24 * scale) // 2, int(24 * scale) // 2, (255, 255, 255))
+    draw_filled_ellipse(cx + eye_dx + int(60 * scale), eye_y + int(36 * scale), int(24 * scale) // 2, int(24 * scale) // 2, (255, 255, 255))
 
-    # Iris subtle radial lighter rim: draw concentric ellipses with increasing transparency
-    iris = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    idraw = ImageDraw.Draw(iris)
-    for i, a in enumerate((80, 40, 20)):
-        pad = int(i * 8 * scale)
-        idraw.ellipse([left_eye[0] + pad, left_eye[1] + pad, left_eye[2] - pad, left_eye[3] - pad], outline=(230, 190, 150, a), width=int(6 * scale))
-        idraw.ellipse([right_eye[0] + pad, right_eye[1] + pad, right_eye[2] - pad, right_eye[3] - pad], outline=(230, 190, 150, a), width=int(6 * scale))
-    iris = iris.filter(ImageFilter.GaussianBlur(radius=6))
-    img = Image.alpha_composite(img, iris)
-    draw = ImageDraw.Draw(img)
-
-    # Nose
-    nose_w = int(36 * scale)
-    nose_h = int(28 * scale)
     nose_cx = cx
     nose_cy = cy - int(10 * scale)
-    nose = [(nose_cx - nose_w // 2, nose_cy), (nose_cx + nose_w // 2, nose_cy), (nose_cx, nose_cy + nose_h)]
-    draw.polygon(nose, fill=nose_col)
+    draw_filled_ellipse(nose_cx, nose_cy + int(8 * scale), int(18 * scale), int(14 * scale), nose_col)
 
-    # Mouth: small omega using arcs
-    mouth_y = nose_cy + int(36 * scale)
-    draw.arc([nose_cx - int(30 * scale), mouth_y - int(8 * scale), nose_cx, mouth_y + int(28 * scale)], start=200, end=320, fill=(80, 60, 50), width=int(6 * scale))
-    draw.arc([nose_cx, mouth_y - int(8 * scale), nose_cx + int(30 * scale), mouth_y + int(28 * scale)], start=220, end=340, fill=(80, 60, 50), width=int(6 * scale))
+    draw_line_thick(nose_cx - int(30 * scale), nose_cy + int(36 * scale), nose_cx, nose_cy + int(60 * scale), int(6 * scale), (80, 60, 50))
+    draw_line_thick(nose_cx, nose_cy + int(60 * scale), nose_cx + int(30 * scale), nose_cy + int(36 * scale), int(6 * scale), (80, 60, 50))
 
-    # Whiskers
-    # Whiskers: draw thinner main strokes and a faint blurred layer for softness
-    whisk = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    wdraw = ImageDraw.Draw(whisk)
-    for i, oy in enumerate((-6, 6, 18)):
-        wdraw.line([(nose_cx - int(12 * scale), nose_cy + int(6 * scale) + int(oy * scale)), (nose_cx - int(180 * scale), nose_cy + int(6 * scale) + int(oy * scale))], fill=(160, 160, 160, 255), width=int(4 * scale))
-        wdraw.line([(nose_cx + int(12 * scale), nose_cy + int(6 * scale) + int(oy * scale)), (nose_cx + int(180 * scale), nose_cy + int(6 * scale) + int(oy * scale))], fill=(160, 160, 160, 255), width=int(4 * scale))
-    # soft halo
-    whisk = whisk.filter(ImageFilter.GaussianBlur(radius=3))
-    img = Image.alpha_composite(img, whisk)
-    draw = ImageDraw.Draw(img)
+    for oy in (-6, 6, 18):
+        draw_line_thick(nose_cx - int(12 * scale), nose_cy + int(6 * scale) + int(oy * scale), nose_cx - int(180 * scale), nose_cy + int(6 * scale) + int(oy * scale), int(4 * scale), (160, 160, 160), alpha=220)
+        draw_line_thick(nose_cx + int(12 * scale), nose_cy + int(6 * scale) + int(oy * scale), nose_cx + int(180 * scale), nose_cy + int(6 * scale) + int(oy * scale), int(4 * scale), (160, 160, 160), alpha=220)
 
-    # subtle head shading for roundness
-    shade = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shade)
-    sd.ellipse([head_box[0] + int(40 * scale), head_box[1] + int(40 * scale), head_box[2] - int(40 * scale), head_box[3] - int(20 * scale)], fill=(230, 210, 200, 28))
-    shade = shade.filter(ImageFilter.GaussianBlur(radius=28))
-    img = Image.alpha_composite(img, shade)
-    draw = ImageDraw.Draw(img)
+    draw_filled_ellipse(cx - int(210 * scale), cy + int(60 * scale), int(60 * scale), int(36 * scale), blush_col, alpha=200)
+    draw_filled_ellipse(cx + int(210 * scale), cy + int(60 * scale), int(60 * scale), int(36 * scale), blush_col, alpha=200)
 
-    # Blush
-    draw.ellipse([cx - int(260 * scale), cy + int(20 * scale), cx - int(160 * scale), cy + int(100 * scale)], fill=blush_col)
-    draw.ellipse([cx + int(160 * scale), cy + int(20 * scale), cx + int(260 * scale), cy + int(100 * scale)], fill=blush_col)
-
-    # Floating hearts
-    def draw_heart(cxh, cyh, s):
-        # two circles + triangle
+    def draw_heart(cxh, cyh, s=1.0):
         r = int(12 * scale * s)
-        h = Image.new('RGBA', (W, H), (0,0,0,0))
-        hd = ImageDraw.Draw(h)
-        hd.ellipse([cxh - r, cyh - r, cxh, cyh], fill=bow_col + (255,))
-        hd.ellipse([cxh, cyh - r, cxh + r, cyh], fill=bow_col + (255,))
-        hd.polygon([(cxh - r, cyh), (cxh + r, cyh), (cxh, cyh + int(16 * scale * s))], fill=bow_col + (255,))
-        return h
+        draw_filled_ellipse(cxh - r // 2, cyh - r // 2, r, r, bow_col)
+        draw_filled_ellipse(cxh + r // 2, cyh - r // 2, r, r, bow_col)
+        ymin = cyh
+        for y in range(ymin, ymin + int(16 * scale * s) + 1):
+            t = (y - ymin) / (16 * scale * s)
+            halfw = int((1 - t) * r * 1.0)
+            for x in range(cxh - halfw, cxh + halfw + 1):
+                c.blend_pixel(x, y, bow_col, 255)
 
-    hearts = [draw_heart(cx - int(300 * scale), cy - int(200 * scale), 1.1),
-              draw_heart(cx + int(260 * scale), cy - int(260 * scale), 0.9),
-              draw_heart(cx + int(120 * scale), cy - int(320 * scale), 0.8)]
-    for h in hearts:
-        img = Image.alpha_composite(img, h)
+    draw_heart(cx - int(300 * scale), cy - int(200 * scale), 1.1)
+    draw_heart(cx + int(260 * scale), cy - int(260 * scale), 0.9)
+    draw_heart(cx + int(120 * scale), cy - int(320 * scale), 0.8)
 
-    # Composite finished; downscale to target size
-    out = img.convert('RGBA').resize((out_w, out_w), resample=Image.LANCZOS).convert('RGB')
+    out = Canvas(out_w, out_w, bg=(0, 0, 0))
+    for y in range(out.h):
+        for x in range(out.w):
+            sx = x * scale
+            sy = y * scale
+            r = g = b = 0
+            for yy in (0, 1):
+                for xx in (0, 1):
+                    i = ((sy + yy) * W + (sx + xx)) * 3
+                    r += c.buf[i]
+                    g += c.buf[i + 1]
+                    b += c.buf[i + 2]
+            out.set_pixel(x, y, (r // 4, g // 4, b // 4))
 
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    # Save with optimization
-    out.save(p, 'PNG', optimize=True, compress_level=9)
+    out.write_png(str(p))
 
 
 if __name__ == '__main__':

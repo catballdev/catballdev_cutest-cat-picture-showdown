@@ -1,8 +1,8 @@
 """Run the local draw_entry to produce entry.png for the submission.
 
-Writes a deterministic PNG into $MAKEFUN_OUTPUT_DIR (or /output). The
-module is intentionally tiny and dependency-free beyond the standard
-library and Pillow used by the drawing code.
+Writes a deterministic PNG into $MAKEFUN_OUTPUT_DIR (or /output).
+The drawing code uses only the Python standard library so it runs in
+minimal sandboxes without external dependencies.
 """
 
 import os
